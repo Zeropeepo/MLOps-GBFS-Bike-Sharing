@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+tmp/
+output/
+docs/
+.vscode/
+.devcontainer/
+*.zip
+*.pdf
+.codegraph/

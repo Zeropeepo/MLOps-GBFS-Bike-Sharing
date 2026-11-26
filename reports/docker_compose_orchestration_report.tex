@@ -1,0 +1,147 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{float}
+\usepackage{fancyhdr}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\setlength{\headheight}{14pt}
+\setlength{\emergencystretch}{3em}
+
+\renewcommand{\figurename}{Gambar}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{MLOps GBFS Bike-Sharing}
+\rhead{Laporan Orkestrasi Docker Compose}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0pt}
+\captionsetup{font=small,labelfont=bf}
+
+\begin{document}
+
+\begin{center}
+  {\LARGE\bfseries Laporan Orkestrasi Sistem MLOps dengan Docker Compose}\par
+  \vspace{4pt}
+  Sistem Prediksi Ketersediaan Sepeda GBFS Bike-Sharing\par
+  Rimba Nevada (245150201111013) | 26 November 2026
+\end{center}
+
+\section*{1. Identifikasi Layanan dan Arsitektur Sistem}
+Sistem prediksi ketersediaan sepeda dan slot dok (horizon 30 menit ke depan)
+diorganisasikan melalui file \texttt{docker-compose.yaml} pada direktori utama
+repositori. Manifest ini menjalankan tiga layanan sekaligus dalam satu custom
+bridge network agar server inferensi dapat mengambil model langsung dari server
+metadata MLflow.
+
+\begin{tabularx}{\textwidth}{@{}>{\ttfamily\small}p{2.2cm}>{\ttfamily\small}p{3.0cm}>{\raggedright\arraybackslash}X>{\ttfamily\small}p{2.4cm}>{\raggedright\arraybackslash}p{3.3cm}@{}}
+\toprule
+\normalfont\bfseries Layanan & \normalfont\bfseries Container & \bfseries Peran & \normalfont\bfseries Port Host & \bfseries Volume Persisten \\
+\midrule
+mlflow-server & gbfs-mlflow-server & Server metadata eksperimen dan Model Registry MLflow & 127.0.0.1:5000 & \texttt{gbfs-mlflow-data} (\texttt{/mlflow}) \\
+\addlinespace[4pt]
+api-service & gbfs-api-service & REST API inferensi berbasis FastAPI & 127.0.0.1:8000 & Stateless (tarik model via HTTP) \\
+\addlinespace[4pt]
+minio & gbfs-minio & Object storage S3-compatible untuk remote DVC & 127.0.0.1:9000, 127.0.0.1:9001 & \texttt{gbfs-minio-data} (\texttt{/data}) \\
+\bottomrule
+\end{tabularx}
+
+\section*{2. Konfigurasi Jaringan, Volume, dan Ketergantungan}
+Manifest \texttt{docker-compose.yaml} mengatur komunikasi jaringan, penyimpanan
+data, serta urutan startup antar layanan melalui mekanisme berikut:
+
+\begin{itemize}
+  \item Jaringan custom bridge \texttt{gbfs-network} (nama bridge
+        \texttt{gbfs-bridge-network}) menghubungkan ketiga container. Lewat DNS
+        internal Docker, \texttt{api-service} memanggil MLflow pada alamat
+        \texttt{http://mlflow-server:5000}. Inspeksi jaringan mencatat IP
+        \texttt{172.20.0.2} untuk \texttt{gbfs-minio}, \texttt{172.20.0.3} untuk
+        \texttt{gbfs-mlflow-server}, dan \texttt{172.20.0.4} untuk
+        \texttt{gbfs-api-service}.
+  \item Named volume \texttt{gbfs-mlflow-data} menyimpan database SQLite
+        (\texttt{mlflow.db}) dan artefak model pada \texttt{/mlflow}, sementara
+        \texttt{gbfs-minio-data} menyimpan bucket MinIO pada \texttt{/data} agar
+        data tetap aman saat container dimatikan dengan \texttt{docker compose down}.
+  \item Skrip \texttt{docker/start\_mlflow.sh} menyalin database template saat
+        volume masih kosong dan menulis ulang prefix path \texttt{mlruns} host
+        menjadi URI \texttt{mlflow-artifacts:}, sehingga server MLflow dengan
+        opsi \texttt{--serve-artifacts} dapat mengirim berkas model melalui HTTP.
+  \item Layanan \texttt{api-service} memakai \texttt{depends\_on} dengan kondisi
+        \texttt{service\_healthy} terhadap \texttt{mlflow-server}. Container API
+        baru mulai berjalan setelah endpoint \texttt{/health} pada MLflow
+        mengembalikan status sehat.
+  \item Seluruh port dibatasi pada \texttt{127.0.0.1}, dan image pada
+        \texttt{docker/Dockerfile} menjalankan proses memakai user non-root
+        \texttt{app} (UID 1000).
+\end{itemize}
+
+\section*{3. Eksekusi dan Verifikasi Status Kontainer}
+Seluruh layanan dibangun dan dinyalakan dengan perintah
+\texttt{docker compose up -d}, lalu status dan kesehatan container diperiksa
+memakai \texttt{docker compose ps}.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{{"docker_compose_evidence/docker compose ps pic.png"}}
+  \caption{Hasil eksekusi \texttt{docker compose up -d} dan \texttt{docker compose ps} yang menampilkan \texttt{gbfs-api-service} (\texttt{healthy}), \texttt{gbfs-mlflow-server} (\texttt{healthy}), dan \texttt{gbfs-minio} (\texttt{Up}).}
+\end{figure}
+
+\section*{4. Pengujian Komunikasi Antar-Kontainer dan Inferensi}
+Saat startup, container \texttt{gbfs-api-service} terhubung ke
+\texttt{http://mlflow-server:5000} melalui jaringan bridge dan mengunduh 6/6
+berkas artefak model \texttt{GBFSBikeAvailabilityRegressor} stage
+\texttt{Production} versi 3 sebelum server Uvicorn mulai menerima permintaan.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{{"docker_compose_evidence/logs api-service.png"}}
+  \caption{Log container \texttt{gbfs-api-service} ketika menarik artefak model Production dari tracking server.}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{{"docker_compose_evidence/curl model info.png"}}
+  \caption{Pengujian \texttt{GET /model-info} pada port \texttt{8000} yang mengembalikan metadata model versi 3 (\texttt{run\_id}: \texttt{7a1a6c9ab27a44378c36b69a6072f9e3}), 14 fitur input, dan 2 target prediksi.}
+\end{figure}
+
+Pengujian endpoint HTTP lain juga mengembalikan status \texttt{200}:
+
+\begin{itemize}
+  \item Permintaan \texttt{GET http://127.0.0.1:8000/health} menghasilkan
+        status \texttt{healthy} dengan \texttt{model\_loaded: true} dan
+        \texttt{mlflow\_tracking\_uri: "http://mlflow-server:5000"}.
+  \item Permintaan \texttt{POST http://127.0.0.1:8000/predict} untuk stasiun
+        \texttt{66db8813-0aca-416b} (kapasitas 19, 2 sepeda tersedia, 15 dok
+        kosong) mengembalikan prediksi \texttt{predicted\_num\_bikes\_30m: 1.53}
+        dan \texttt{predicted\_num\_docks\_30m: 15.4} dari model versi 3.
+  \item Permintaan \texttt{GET http://127.0.0.1:9000/minio/health/live}
+        mengembalikan kode HTTP \texttt{200}.
+\end{itemize}
+
+\section*{5. Cara Menjalankan Sistem dengan Satu Perintah}
+Panduan replikasi sudah ditambahkan pada \texttt{README.md}. Pengguna pada mesin
+baru cukup menyalin \texttt{.env.example} ke \texttt{.env} (opsional jika ingin
+mengubah port atau kredensial default) lalu menjalankan:
+
+\begin{verbatim}
+docker compose up -d
+docker compose ps
+\end{verbatim}
+
+Gunakan \texttt{docker compose down} untuk menghentikan seluruh container tanpa
+menghapus volume data, atau \texttt{docker compose down -v} untuk membersihkan
+container beserta volume penyimpanan.
+
+\end{document}

@@ -246,5 +246,17 @@ output/pdf/data_architecture.pdf
 /src/station_features.csv
 /output/github-actions/
 /output/dvc-metadata.zip
+/output/LK8_RIMBA NEVADA/
+/output/LK8_RIMBA NEVADA.zip
+/output/pengumpulan-mlops/
 /reports/evidence/gbfs_capture_*.json
 /tmp/
+/.github/context-mode/
+
+# LaTeX build intermediates
+*.aux
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
