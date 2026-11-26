@@ -136,7 +136,129 @@ dvc diff <commit-awal> <commit-baru> --show-hash
 
 `dvc diff` merangkum file yang ditambahkan atau berubah beserta hash-nya; perintah ini tidak membandingkan isi CSV per baris. Untuk memeriksa pertambahan baris tabel, gunakan `wc -l data/processed/station_features.csv` dan kurangi satu untuk header.
 
-Pada simulasi proyek ini, commit baseline `359df27` dibandingkan dengan versi baru `4b1f91f`: dua snapshot JSON bertambah, direktori `data/raw/` berubah, dan `data/processed/station_features.csv` berubah dari 4.948 menjadi 7.431 baris termasuk header. Simpan file `.dvc` dan `data/.gitignore` di Git agar versi metadata dapat dibandingkan. Jika DVC remote dikonfigurasi, gunakan `dvc push` untuk mengirim isi cache; `git push` hanya mengirim kode dan metadata Git.
+Pada simulasi proyek ini, commit baseline `359df27` dibandingkan dengan versi baru `4b1f91f`: dua snapshot JSON bertambah, direktori `data/raw/` berubah, dan `data/processed/station_features.csv` berubah dari 4.948 menjadi 7.431 baris termasuk header. Simpan file `.dvc` dan `data/.gitignore` di Git agar versi metadata dapat dibandingkan. `git push` mengirim kode dan metadata Git; `dvc push` mengirim object dataset ke DVC remote.
+
+### Menyimpan object DVC ke MinIO lokal
+
+`docker-compose.yaml` menjalankan image MinIO dari Chainguard dengan digest tetap dan named volume agar object tetap tersimpan setelah container dihentikan. Port API dan Console hanya dibuka di komputer lokal. Remote `minio` sudah ditetapkan di `.dvc/config` sebagai endpoint S3-compatible `http://localhost:9000` dengan bucket `dvc-data`.
+
+Tambahkan `MINIO_ROOT_USER` dan `MINIO_ROOT_PASSWORD` dari `.env.example` ke `.env` lokal. Jangan commit `.env`. Setelah Docker Desktop/daemon berjalan, mulai MinIO:
+
+```bash
+docker compose up -d minio
+```
+
+Buka `http://localhost:9001`, masuk menggunakan kredensial dari `.env`, lalu buat bucket bernama `dvc-data`. Setelah bucket dibuat, muat variabel dari `.env` ke shell dan simpan kredensial DVC di konfigurasi lokal yang diabaikan Git:
+
+```bash
+set -a
+source .env
+set +a
+dvc remote modify --local minio access_key_id "$MINIO_ROOT_USER"
+dvc remote modify --local minio secret_access_key "$MINIO_ROOT_PASSWORD"
+```
+
+Kirim object yang dirujuk metadata DVC saat ini ke MinIO:
+
+```bash
+dvc push
+```
+
+Pada clone lain, siapkan MinIO dengan bucket dan kredensial yang sama, lalu jalankan `dvc pull`. `docker compose down` menghentikan service tanpa menghapus named volume; `docker compose down -v` menghapus volume dan seluruh object yang tersimpan di MinIO.
+
+Dataset yang dirujuk `data/processed.dvc` sudah dikirim ke MinIO lokal dan diuji dengan pengambilan ulang menggunakan cache terpisah. Object DVC lainnya perlu dikirim secara terpisah jika dibutuhkan.
+
+## Training dan tracking eksperimen dengan MLflow
+
+MLflow dipasang di virtual environment lokal melalui `requirements.txt`. Skrip
+`src/modeling/train.py` menjalankan tiga konfigurasi `RandomForestRegressor`
+dengan split kronologis, lalu mencatat parameter, MAE/RMSE/R², model, dan hash
+dataset serta kode ke experiment `GBFS Bike Availability Forecasting`.
+
+Aktifkan environment dan jalankan training dari root repository:
+
+```bash
+source .venv/bin/activate
+python src/modeling/train.py
+```
+
+Training sekarang menghasilkan metadata kandidat di `tmp/mlops/candidate.json`
+dan ringkasan di `tmp/mlops/training-results.md`. Kandidat belum didaftarkan ke
+Registry. Gunakan `MLFLOW_TRACKING_URI` untuk menghubungkan training ke server
+MLflow, misalnya `http://127.0.0.1:5000` pada self-hosted runner di komputer yang
+sama. Jika variabel tersebut tidak ditetapkan, training memakai `mlflow.db` lokal.
+
+Sebelum training otomatis, workflow mengambil `data/processed.dvc` dan menjalankan
+`python -m src.modeling.validate_dataset`. Validasi memeriksa skema, nilai, waktu,
+serta pemisahan kronologis. Observasi training yang label masa depannya belum
+tersedia saat awal validasi dikeluarkan dari training. Bila tidak ada baris
+training yang tersisa, proses berhenti dan memerlukan data berlabel dari waktu
+lain. Nilai jumlah yang melebihi kapasitas dicatat sebagai peringatan agar dapat
+ditinjau tanpa mengubah dataset secara otomatis.
+
+Dataset DVC terbaru memiliki data validasi dari 9 November 2026, setelah label
+training pada Oktober tersedia. Angka evaluasi LK-06 dan LK-07 berasal dari split
+sebelumnya, ketika label training masih bertumpang tindih dengan awal waktu
+validasi. Perbandingan historisnya perlu dievaluasi ulang dengan pemisahan waktu
+yang sesuai.
+
+Untuk membuka dashboard lokal, jalankan di terminal lain:
+
+```bash
+mlflow server --backend-store-uri sqlite:///mlflow.db --host 127.0.0.1 --port 5000
+```
+
+Buka `http://127.0.0.1:5000` dan pilih experiment tersebut untuk membandingkan
+run. Database SQLite dan model artifacts MLflow tetap di komputer lokal dan
+diabaikan oleh Git. Laporan hasil beserta parameter model dengan mean RMSE
+terendah ada di `reports/mlflow_experiment_report.md`.
+
+## Registry, promosi, dan inferensi model (LK-07)
+
+Model terdaftar menggunakan nama `GBFSBikeAvailabilityRegressor`. Versi 1--3
+berasal dari eksperimen LK-06. Kandidat versi 4 dilatih dengan parameter
+berbeda (`n_estimators=250`, `max_depth=16`, `min_samples_leaf=2`) melalui:
+
+```bash
+source .venv/bin/activate
+python src/modeling/register_candidate.py
+```
+
+Bandingkan metrik `mean_rmse` di MLflow; makin rendah makin baik. Pada data
+validasi dan split kronologis yang sama, v3 memperoleh mean RMSE 3.375959,
+sedangkan kandidat v4 memperoleh 3.381669. Karena v3 lebih baik, v3 dipilih
+untuk inferensi. Jalankan transisi `None -> Staging -> Production` dan tulis
+metadata lineage ke `models/production_model.yaml` dengan:
+
+```bash
+python src/modeling/promote_model.py 3
+dvc add models/production_model.yaml
+git add models/production_model.yaml.dvc models/.gitignore
+```
+
+`models/production_model.yaml.dvc` adalah pointer DVC untuk metadata versi
+Production. File YAML yang dirujuk mencatat nama dan versi Registry, run ID,
+parameter, metrik, hash feature table, serta hash pointer DVC data mentah dan
+data terproses. Simpan file pointer tersebut di Git agar lineage dapat ditinjau
+dan dibandingkan antar commit.
+
+Uji kesiapan inferensi dengan model stage Production:
+
+```bash
+python src/modeling/infer_registry.py
+```
+
+URI default adalah `models:/GBFSBikeAvailabilityRegressor/Production`. Model
+memprediksi jumlah sepeda dan dock kosong untuk input stasiun baru berbentuk
+DataFrame dengan 14 fitur yang sama seperti signature saat training. Untuk
+menggunakan nama model atau endpoint MLflow lain, lihat opsi `--help` pada kedua
+skrip.
+
+Laporan bukti LK-07 disimpan di `reports/model_registry_report.pdf`; sumber
+angka dan metadata dapat diperiksa di `reports/model_registry_results.md`.
+MLflow stages dipakai karena merupakan persyaratan LK-07; dokumentasi MLflow
+menandai stages deprecated dan merekomendasikan aliases untuk implementasi
+baru.
 
 ## Rencana Pipeline MLOps
 
@@ -175,6 +297,8 @@ MLOps-GBFS-Bike-Sharing/
 │   └── figures/
 ├── src/
 ├── .gitignore
+├── .env.example
+├── docker-compose.yaml
 ├── LICENSE
 ├── README.md
 └── requirements.txt
@@ -398,6 +522,109 @@ Perubahan kemudian diajukan melalui pull request dari `feat/initial-eda` menuju 
 
 Branch `main` diperlakukan sebagai versi stabil, sedangkan branch `feat/*` digunakan untuk pengembangan fitur atau eksperimen.
 
+## Orkestrasi Sistem dengan Docker Compose
+
+File [docker-compose.yaml](docker-compose.yaml) menjalankan layanan inferensi model, server metadata MLflow, dan object storage MinIO dalam satu jaringan bridge bernama `gbfs-bridge-network`.
+
+```mermaid
+flowchart TD
+    Client["Client"] -->|"http://127.0.0.1:8000"| API["api-service (FastAPI)"]
+    Client -->|"http://127.0.0.1:5000"| MLFLOW["mlflow-server (MLflow)"]
+    Client -->|"http://127.0.0.1:9001"| MINIO["minio (S3 Storage)"]
+
+    API -->|"http://mlflow-server:5000"| MLFLOW
+    API -.->|"depends_on: service_healthy"| MLFLOW
+    MLFLOW --- VOL_MLFLOW[("gbfs-mlflow-data")]
+    MINIO --- VOL_MINIO[("gbfs-minio-data")]
+```
+
+Layanan yang berjalan:
+
+| Layanan | Port host | Fungsi | Volume persisten |
+| --- | --- | --- | --- |
+| `mlflow-server` | `127.0.0.1:5000` | Server tracking eksperimen dan Model Registry | `gbfs-mlflow-data` (`/mlflow`) |
+| `api-service` | `127.0.0.1:8000` | REST API inferensi ketersediaan sepeda 30 menit ke depan | Stateless (menarik model via HTTP) |
+| `minio` | `127.0.0.1:9000`, `9001` | Object storage S3-compatible untuk remote DVC | `gbfs-minio-data` (`/data`) |
+
+Container `api-service` menunggu `mlflow-server` berstatus `healthy` sebelum startup, lalu memuat model `models:/GBFSBikeAvailabilityRegressor/Production` melalui DNS internal `http://mlflow-server:5000`.
+
+### Menjalankan seluruh sistem
+
+Salin konfigurasi default jika belum memiliki `.env`, pastikan daemon Docker aktif, lalu jalankan seluruh layanan dengan satu perintah:
+
+```bash
+cp -n .env.example .env
+docker compose up -d
+```
+
+Periksa status container dan healthcheck masing-masing layanan:
+
+```bash
+docker compose ps
+```
+
+### Pengujian komunikasi layanan dan inferensi
+
+Cek kesiapan API dan metadata model yang ditarik dari `mlflow-server`:
+
+```bash
+curl -s http://127.0.0.1:8000/health | jq .
+curl -s http://127.0.0.1:8000/model-info | jq .
+```
+
+Kirim satu observasi stasiun ke endpoint `/predict`:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{
+    "station_id": "66db8813-0aca-416b",
+    "capacity": 19.0,
+    "num_bikes_available": 2.0,
+    "num_docks_available": 15.0,
+    "collected_hour_utc": 12.0,
+    "collected_day_of_week_utc": 3.0,
+    "is_weekend_utc": 0.0,
+    "bike_availability_ratio": 0.105,
+    "dock_availability_ratio": 0.789,
+    "previous_num_bikes_available": 2.0,
+    "previous_num_docks_available": 15.0
+  }' | jq .
+```
+
+Contoh respons `/predict` yang terverifikasi pada model versi 3:
+
+```json
+{
+  "model_uri": "models:/GBFSBikeAvailabilityRegressor/Production",
+  "model_name": "GBFSBikeAvailabilityRegressor",
+  "model_version": "3",
+  "predictions": [
+    {
+      "station_id": "66db8813-0aca-416b",
+      "predicted_num_bikes_30m": 1.53,
+      "predicted_num_docks_30m": 15.4
+    }
+  ]
+}
+```
+
+Dokumentasi OpenAPI tersedia di `http://127.0.0.1:8000/docs`, MLflow UI di `http://127.0.0.1:5000`, dan MinIO Console di `http://127.0.0.1:9001`.
+
+### Menghentikan sistem
+
+Hentikan container tanpa menghapus volume persisten:
+
+```bash
+docker compose down
+```
+
+Hentikan container sekaligus hapus volume penyimpanan:
+
+```bash
+docker compose down -v
+```
+
 ## Reproducibility
 
 Reproducibility diterapkan melalui:
@@ -414,38 +641,22 @@ Dengan pendekatan ini, pengguna lain dapat membuka repository melalui Codespaces
 
 ## Status Proyek
 
-Proyek saat ini berada pada tahap inisialisasi fondasi MLOps.
+Proyek saat ini telah mencakup pipeline data, eksperimen model, registry, otomatisasi training, dan orkestrasi layanan inferensi via Docker Compose.
 
 Komponen yang telah disiapkan:
 
-* [x] Repository GitHub
-* [x] `.gitignore` khusus Python dan proyek MLOps
-* [x] Lisensi MIT
-* [x] Struktur direktori
-* [x] Konfigurasi GitHub Codespaces
-* [x] Dependency pengembangan
-* [x] Rencana initial EDA
-* [x] Penerapan GitHub Flow
+* [x] Repository GitHub dan alur kerja GitHub Flow
+* [x] `.gitignore`, `.dockerignore`, dan `.env.example`
+* [x] Pengambilan snapshot GBFS terjadwal dan validasi preprocessing
+* [x] Versioning dataset dan metadata model dengan DVC dan MinIO
+* [x] Tracking eksperimen dan Model Registry dengan MLflow
+* [x] Validasi dataset anti-kebocoran kronologis dan otomatisasi CI/CD
+* [x] API inferensi FastAPI dan orkestrasi multi-container dengan Docker Compose
 
-Komponen yang telah disiapkan pada tahap ini:
-
-* [x] Pengambilan snapshot GBFS bertimestamp dan manifest per capture
-* [x] Polling berkala dan retry saat terjadi error koneksi
-* [x] Validasi serta preprocessing pasangan feed
-* [x] Sampel data mentah dan tabel hasil preprocessing
-* [x] Dokumentasi cara menjalankan ingestion dan preprocessing
-
-Komponen yang direncanakan pada tahap berikutnya:
+Komponen yang belum diimplementasikan:
 
 * [ ] Initial exploratory data analysis
-* [ ] Pengumpulan data terjadwal
-* [ ] Feature engineering
-* [ ] Baseline forecasting
-* [ ] Evaluasi deret waktu
-* [ ] Model registry
-* [ ] Monitoring data dan model
-* [ ] Continuous training
-* [ ] Inference service
+* [ ] Monitoring drift data dan performa model di produksi
 
 ## Lisensi
 

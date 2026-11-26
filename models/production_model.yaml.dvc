@@ -1,0 +1,5 @@
+outs:
+- md5: 3bb1d76fb62ae820915ea63854566f01
+  size: 1240
+  hash: md5
+  path: production_model.yaml
